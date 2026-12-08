@@ -4,7 +4,9 @@ Nano3D is a Blender-inspired 3D modelling and animation app for the Game Boy Adv
 
 ![Nano3D running in mGBA. The selected teal cube is outlined in orange, with the tools on the left and scene hierarchy on the right.](examples/viewport.png)
 
-[![Watch the Nano3D demo on YouTube. The thumbnail reads “3D Modeling on a GBA” and shows Aster Interceptor in the animation timeline.](examples/nano3d-youtube-thumbnail.png)](https://youtu.be/Oy-pJVyVji8)
+## Demo
+
+[Watch the Nano3D demo on YouTube](https://youtu.be/Oy-pJVyVji8)
 
 The recording builds and saves a six-part roadster, demonstrates vertex and edge tools on a cube, and inspects Aster Interceptor from several angles. At **2:38** it selects both wings with **R + A**, moves them together, and restores both with one Undo. At **2:52** it keyframes both wings together and plays the loop. At **3:09** it opens Aster's full flight loop. The video shows the GBA framebuffer at 4× scale.
 
