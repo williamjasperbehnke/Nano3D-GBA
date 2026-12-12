@@ -10,7 +10,7 @@ enum Key : uint16_t {
 };
 
 struct Input {
-    unsigned held, pressed, repeat, age, elapsed, time, modifiers;
+    unsigned held, pressed, released, repeat, age, elapsed, time, modifiers;
     bool additivePick;
     bool hit(Key key) const { return pressed&key; }
     bool step(Key key) const { return repeat&key; }

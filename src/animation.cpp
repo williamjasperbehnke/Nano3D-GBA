@@ -63,9 +63,7 @@ Pose animatedPose(const Object& object, int frame) {
             interpolate(a.pose.scale,b.pose.scale,elapsed,duration)};
 }
 
-void animateShowcase(Scene& scene) {
-    makeShowcase(scene);
-    scene.active = 0;
+void addAsterFlight(Scene& scene) {
     constexpr Vertex banks[] = {{0,0,0},{0,13,0},{4,0,0},{0,243,0}};
     constexpr Vec offsets[] = {{0,0,0},{84,-200,190},{0,-355,255},{-84,-200,190}};
     for (Object& object : scene.objects) {

@@ -15,7 +15,6 @@ constexpr int CoordinateLimit = 8191;
 constexpr int SceneLimit = 16383;
 constexpr int MinDistance = 320;
 constexpr int MaxDistance = 64*Unit;
-constexpr int LegacyMaxDistance = 32760;
 constexpr int TrigUnit = 4096;
 
 using ObjectMask = uint8_t;

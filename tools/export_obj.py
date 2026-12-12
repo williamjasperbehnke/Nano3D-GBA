@@ -12,17 +12,16 @@ import struct
 import sys
 import zlib
 
-SLOT_SIZE = 16384
+PROJECT_BANK_SIZE = 8192
+PROJECT_SLOTS = 3
 HEADER = struct.Struct("<4sHHIII")
-BASE_VERSION = 1
-ANIMATION_VERSION = 2
+FORMAT_VERSION = 3
 MAX_KEYS = 8
 ANIMATION_FRAMES = 60
 SCENE_LIMIT = 16383
 MAX_DISTANCE = 64 * 256
-LEGACY_MAX_DISTANCE = 32760
 HIDDEN_BIT = 128
-MAX_PAYLOAD = 16 + 6 * (22 + 96 * 6 + 144 * 6 + 1 + MAX_KEYS * 19)
+MAX_PAYLOAD = 16 + 6 * (22 + 96 * 6 + 144 * 4 + 1 + MAX_KEYS * 19)
 KINDS = ("Cube", "Plane", "Pyramid", "Cylinder", "Cone", "Sphere", "Hull", "Canopy", "Wing",
          "Engine", "Chassis", "Radar", "Leg", "DockRing", "Habitat", "Operations", "Pylons")
 COLORS = (
@@ -73,6 +72,8 @@ class Scene:
     active: int
     flags: int
     meshes: tuple[Mesh, ...]
+    project: int
+    offset: int
 
 
 def read_record(stream: io.BytesIO, layout: str) -> tuple[int, ...]:
@@ -87,7 +88,7 @@ def valid_point(value: Point, low: int, high: int) -> bool:
     return all(low <= component <= high for component in value)
 
 
-def decode(payload: bytes, sequence: int, version: int) -> Scene:
+def decode(payload: bytes, sequence: int, project: int, offset: int) -> Scene:
     stream = io.BytesIO(payload)
     target = read_record(stream, "<3h")
     camera = read_record(stream, "<3h")
@@ -95,7 +96,7 @@ def decode(payload: bytes, sequence: int, version: int) -> Scene:
     active, flags, count, reserved = read_record(stream, "<4B")
     if (active not in (*range(6), 255) or flags > 15 or count > 6 or reserved
             or not valid_point(target, -SCENE_LIMIT, SCENE_LIMIT)
-            or not (0 <= yaw <= 255 and -59 <= pitch <= 59 and 320 <= distance <= LEGACY_MAX_DISTANCE)):
+            or not (0 <= yaw <= 255 and -59 <= pitch <= 59 and 320 <= distance <= MAX_DISTANCE)):
         raise ValueError("invalid scene metadata")
     meshes = []
     seen = set()
@@ -116,65 +117,77 @@ def decode(payload: bytes, sequence: int, version: int) -> Scene:
             raise ValueError("vertex outside fixed-point bounds")
         faces = []
         for _ in range(num_faces):
-            corners, material = read_record(stream, "<2B")
-            if corners not in (3, 4) or material >= len(COLORS):
-                raise ValueError("invalid face record")
-            indices = read_record(stream, f"<{corners}B")
-            if max(indices) >= num_vertices or len(set(indices)) != corners:
+            (packed,) = read_record(stream, "<I")
+            material = packed >> 28
+            indices = tuple((packed >> shift) & 127 for shift in (0, 7, 14, 21))
+            if indices[3] == indices[2]:
+                indices = indices[:3]
+            if max(indices) >= num_vertices or len(set(indices)) != len(indices):
                 raise ValueError("invalid face vertex indices")
             faces.append(Face(material, indices))
         keys = []
-        if version == ANIMATION_VERSION:
-            (num_keys,) = read_record(stream, "<B")
-            if num_keys > MAX_KEYS:
-                raise ValueError("too many animation keyframes")
-            previous = -1
-            for _ in range(num_keys):
-                (frame,) = read_record(stream, "<B")
-                pose = Keyframe(frame, read_record(stream, "<3h"), read_record(stream, "<3h"),
-                                read_record(stream, "<3h"))
-                if (not previous < frame < ANIMATION_FRAMES
-                        or not valid_point(pose.position, -SCENE_LIMIT, SCENE_LIMIT)
-                        or not valid_point(pose.angle, 0, 255)
-                        or not valid_point(pose.scale, 16, 1024)):
-                    raise ValueError("invalid animation keyframe")
-                previous = frame
-                keys.append(pose)
+        (num_keys,) = read_record(stream, "<B")
+        if num_keys > MAX_KEYS:
+            raise ValueError("too many animation keyframes")
+        previous = -1
+        for _ in range(num_keys):
+            (frame,) = read_record(stream, "<B")
+            pose = Keyframe(frame, read_record(stream, "<3h"), read_record(stream, "<3h"),
+                            read_record(stream, "<3h"))
+            if (not previous < frame < ANIMATION_FRAMES
+                    or not valid_point(pose.position, -SCENE_LIMIT, SCENE_LIMIT)
+                    or not valid_point(pose.angle, 0, 255)
+                    or not valid_point(pose.scale, 16, 1024)):
+                raise ValueError("invalid animation keyframe")
+            previous = frame
+            keys.append(pose)
         meshes.append(Mesh(slot, kind, position, angle, scale, vertices, tuple(faces),
                            bool(slot_flags & HIDDEN_BIT), tuple(keys)))
     if stream.read(1) or (active != 255 and active not in seen):
         raise ValueError("invalid scene length or active object")
-    return Scene(sequence, target, camera, active, flags, tuple(meshes))
+    return Scene(sequence, target, camera, active, flags, tuple(meshes), project, offset)
 
 
-def read_scene(data: bytes) -> Scene:
+def read_scene(data: bytes, project: int | None = None) -> Scene:
     newest = None
     problems = []
-    for slot in (0, SLOT_SIZE):
-        if len(data) < slot + HEADER.size:
+    valid_record = False
+    for bank in range(PROJECT_SLOTS+1):
+        offset = bank*PROJECT_BANK_SIZE
+        if len(data) < offset+HEADER.size:
+            break
+        magic, version, layout, sequence, length, checksum = HEADER.unpack_from(data,offset)
+        if magic != b"N3DP":
             continue
-        magic, version, header_size, sequence, length, checksum = HEADER.unpack_from(data, slot)
-        if magic != b"N3DS":
-            continue
-        if version not in (BASE_VERSION, ANIMATION_VERSION):
+        if version != FORMAT_VERSION:
             problems.append(f"unsupported save version {version}")
             continue
-        end = slot + header_size + length
+        header_size, number = layout & 255, layout >> 8
+        end = offset+header_size+length
         if header_size != HEADER.size or not 16 <= length <= MAX_PAYLOAD or end > len(data):
             problems.append("invalid save length")
             continue
-        payload = data[slot + header_size:end]
-        if zlib.crc32(payload) != checksum:
+        if not 1 <= number <= PROJECT_SLOTS:
+            problems.append("invalid project number")
+            continue
+        payload = data[offset+header_size:end]
+        seed = zlib.crc32(data[offset+4:offset+16])
+        if zlib.crc32(payload,seed) != checksum:
             problems.append("checksum mismatch")
             continue
+        valid_record = True
+        if project is not None and number != project:
+            continue
         try:
-            scene = decode(payload, sequence, version)
+            scene = decode(payload,sequence,number,offset)
         except ValueError as error:
             problems.append(str(error))
             continue
-        if newest is None or 0 < ((scene.sequence - newest.sequence) & 0xFFFFFFFF) < 0x80000000:
+        if newest is None or 0 < ((scene.sequence-newest.sequence) & 0xFFFFFFFF) < 0x80000000:
             newest = scene
     if newest is None:
+        if project is not None and valid_record and not problems:
+            raise ValueError(f"Project {project} is empty")
         message = "; ".join(problems) if problems else "no Nano3D cartridge save signature"
         raise ValueError(message)
     return newest
@@ -261,13 +274,15 @@ def main() -> int:
     parser.add_argument("save", type=Path, help="raw emulator or cartridge SRAM (.sav or .srm)")
     parser.add_argument("obj", type=Path, help="destination OBJ path; MTL is written alongside it")
     parser.add_argument("--frame", type=int, help="export one animation pose (1–60); defaults to the base scene")
+    parser.add_argument("--project", type=int, choices=range(1, PROJECT_SLOTS+1),
+                        help="cartridge project slot; defaults to the most recently saved project")
     args = parser.parse_args()
     if args.obj.suffix.lower() != ".obj":
         parser.error("destination must have an .obj extension")
     if args.frame is not None and not 1 <= args.frame <= ANIMATION_FRAMES:
         parser.error("animation frame must be between 1 and 60")
     try:
-        scene = read_scene(args.save.read_bytes())
+        scene = read_scene(args.save.read_bytes(), args.project)
         mtl = export(scene, args.obj, None if args.frame is None else args.frame - 1)
     except (OSError, ValueError) as error:
         print(f"Nano3D export: {error}", file=sys.stderr)

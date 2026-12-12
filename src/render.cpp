@@ -192,6 +192,42 @@ void prepareGeometry(const Scene& scene, bool topologyChanged) {
     }
 }
 
+void frameProjectPreview(Scene& scene, Rect viewport) {
+    Vec low{INT32_MAX,INT32_MAX,INT32_MAX}, high{INT32_MIN,INT32_MIN,INT32_MIN};
+    bool found = false;
+    for (int i=0; i<MaxObjects; ++i) {
+        const Object& object = scene.objects[i];
+        if (!object.used || object.hidden) continue;
+        for (int j=0; j<object.vertices; ++j) {
+            const Vec p = geometry.points[i][j];
+            low = {p.x < low.x ? p.x : low.x,p.y < low.y ? p.y : low.y,p.z < low.z ? p.z : low.z};
+            high = {p.x > high.x ? p.x : high.x,p.y > high.y ? p.y : high.y,p.z > high.z ? p.z : high.z};
+            found = true;
+        }
+    }
+    if (!found) return;
+    scene.camera.target = vertex({(low.x+high.x)/2,(low.y+high.y)/2,(low.z+high.z)/2},32767);
+    const Vec center = scene.camera.target.vec();
+    const Vertex yaw{0,0,scene.camera.yaw}, pitch{scene.camera.pitch,0,0};
+    const int focal = (viewport.h*114+61)/123;
+    const int halfWidth = viewport.w/2-5, halfHeight = viewport.h/2-5;
+    int distance = MinDistance;
+    for (int i=0; i<MaxObjects; ++i) {
+        const Object& object = scene.objects[i];
+        if (!object.used || object.hidden) continue;
+        for (int j=0; j<object.vertices; ++j) {
+            const Vec p = rotate(rotate(sub(geometry.points[i][j],center),yaw),pitch);
+            const int horizontal = (absInt(p.x)*focal+halfWidth-1)/halfWidth;
+            const int vertical = (absInt(p.z)*focal+halfHeight-1)/halfHeight;
+            const int along = scene.orthographic ? 0 : p.y;
+            const int extent = (horizontal > vertical ? horizontal : vertical)-along;
+            if (extent > distance) distance = extent;
+            if (Near-p.y > distance) distance = Near-p.y;
+        }
+    }
+    scene.camera.distance = clamp(distance,MinDistance,32767);
+}
+
 static IWRAM_CODE bool submit(const CameraPoint& a, const CameraPoint& b, const CameraPoint& c,
                           int slot, int face, bool twoSided) {
     const Projected p = a.projected, q = b.projected, s = c.projected;
@@ -336,7 +372,7 @@ static void drawGizmo(const Object& object, Mode mode, Selection sel, int axis, 
 }
 
 IWRAM_CODE RenderStats render(const Scene& scene, Rect viewport, Mode mode, Selection selected,
-                              ObjectMask objects, int gizmoAxis, Transform gizmoTool) {
+                              ObjectMask objects, bool gizmoVisible, int gizmoAxis, Transform gizmoTool) {
     const Camera& camera = scene.camera;
     view = {camera.target.vec(),viewport,cosine(camera.yaw),sine(camera.yaw),
             cosine(camera.pitch),sine(camera.pitch),camera.distance,scene.orthographic,
@@ -434,7 +470,7 @@ IWRAM_CODE RenderStats render(const Scene& scene, Rect viewport, Mode mode, Sele
         const bool active = highlighted&objectBit(s);
         if (scene.wire || (active && mode == VertexMode)) drawEditOverlay(object,s,scene.wire,active,mode,selected);
     }
-    if (!scene.hideAxes && scene.active >= 0 && !scene.objects[scene.active].hidden) {
+    if (gizmoVisible && !scene.hideAxes && scene.active >= 0 && !scene.objects[scene.active].hidden) {
         drawGizmo(scene.objects[scene.active],mode,selected,gizmoAxis,gizmoTool);
     }
     draw::bounds(draw::Screen);

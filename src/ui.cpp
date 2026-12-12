@@ -1,5 +1,7 @@
 #include "animation.hpp"
 #include "editor.hpp"
+#include "projects.hpp"
+#include "save.hpp"
 
 namespace nano {
 
@@ -238,8 +240,8 @@ void status(const Editor& e) {
     box(0,139,240,1,Border);
     if (e.menu != Closed) {
         label(4,142,"D-PAD MOVE  A CHOOSE  B BACK",Text);
-        label(4,152,e.menu == Hierarchy && e.mode == ObjectMode ? "LEFT/RIGHT PANELS  R+A MULTI-SELECT" :
-                    e.menu >= Tools && e.menu <= FileMenu ? "LEFT/RIGHT SWITCH PANELS" : "START CLOSE MENU",Muted);
+        label(4,152,e.menu == Hierarchy && e.mode == ObjectMode ? "L/R TABS  R+A MULTI-SELECT" :
+                    e.menu >= Tools && e.menu <= FileMenu ? "L/R OR LEFT/RIGHT SWITCH TABS" : "START CLOSE MENU",Muted);
         return;
     }
     if (e.modal.active && !e.modal.selectedAxis) {
@@ -275,7 +277,8 @@ void popup(const Editor& e) {
             label(u+3,y+4,captions[i],e.menu == i+1 ? Gold : Muted);
         }
     } else {
-        label(x+7,y+4,menuTitle(e.menu),Orange);
+        const char* title = e.menu == Confirm && e.confirm == SaveToProject ? "OVERWRITE PROJECT?" : menuTitle(e.menu);
+        label(x+7,y+4,title,Orange);
     }
     for (int i=0; i<rows; ++i) {
         const int index = e.scroll+i;
@@ -325,9 +328,114 @@ void modalCard(const Editor& e, Rect v) {
     }
 }
 
+constexpr int CardGap = 6;
+
+constexpr Rect projectCard(int index) {
+    const int w = (Width-(ProjectSlots+1)*CardGap)/ProjectSlots;
+    return {CardGap+index*(w+CardGap),26,w,102};
+}
+
+struct ProjectSummary {
+    int triangles = 0;
+    bool animated = false;
+};
+
+ProjectSummary drawModelPreview(Scene& scene, Rect area) {
+    scene.grid = false;
+    scene.hideAxes = true;
+    prepareGeometry(scene);
+    frameProjectPreview(scene,area);
+    const RenderStats visible = render(scene,area,ObjectMode,{},0,false,-1,Move);
+    ProjectSummary summary;
+    for (const Object& object : scene.objects) {
+        if (!object.used) continue;
+        summary.animated |= object.keyCount != 0;
+        for (int i=0; i<object.faces; ++i) summary.triangles += object.polygons[i].count-2;
+    }
+    if (!visible.triangles) {
+        const char* text = summary.triangles ? "HIDDEN" : "NO FACES";
+        const int width = summary.triangles ? 36 : 48;
+        label(area.x+(area.w-width)/2,area.y+(area.h-7)/2,text,Dim);
+    }
+    return summary;
+}
+
+void projectDetails(int x, int y, ProjectSummary summary) {
+    number(x,y,summary.triangles,Text);
+    const int digits = summary.triangles >= 1000 ? 4 : summary.triangles >= 100 ? 3 :
+                       summary.triangles >= 10 ? 2 : 1;
+    label(x+6*(digits+1),y,"TRI",Muted);
+    label(x,y+10,summary.animated ? "ANIMATED" : "STATIC",summary.animated ? Gold : Dim);
+}
+
+void drawProjectCard(int index, Scene* scene, const BundledProject* bundled) {
+    const Rect card = projectCard(index);
+    const int x = card.x;
+    box(x,card.y,card.w,card.h,Panel);
+    if (bundled) {
+        label(x+4,32,bundled->name,Text);
+        label(x+4,41,bundled->detail,Text);
+    } else {
+        label(x+6,36,"PROJECT",Text);
+        number(x+54,36,index+1,Text);
+    }
+    const Rect preview{x+2,51,card.w-4,51};
+    if (scene) {
+        projectDetails(x+6,108,drawModelPreview(*scene,preview));
+    } else {
+        box(preview.x,preview.y,preview.w,preview.h,View);
+        label(x+21,72,"EMPTY",Dim);
+    }
+    frame(x,card.y,card.w,card.h,Border);
+}
+
+void drawSavedCard(int index, Scene* scene) { drawProjectCard(index,scene,nullptr); }
+
+void drawBundledCard(int index, Scene* scene) {
+    drawProjectCard(index,scene,&BundledProjects[index]);
+}
+
+void projectBrowser(Editor& e) {
+    const bool confirming = e.menu == Confirm;
+    const bool bundled = e.menu == BundledProjectMenu || (confirming && e.confirm == LoadBundled);
+    if (e.projectBrowserDirty) {
+        box(0,0,Width,Height,Back);
+        box(0,17,Width,1,Border);
+        label(6,6,bundled ? "BUNDLED PROJECTS" : "CARTRIDGE PROJECTS",Text);
+        if (bundled) previewBundledProjects(drawBundledCard);
+        else e.occupiedProjects = previewProjects(drawSavedCard);
+        cacheBase();
+        e.projectBrowserDirty = false;
+    }
+    const bool saving = e.menu == SaveProjectMenu || (confirming && e.confirm == SaveToProject);
+    label(186,6,saving ? "SAVE" : "OPEN",Orange);
+    if (!bundled && (e.occupiedProjects&objectBit(e.project))) {
+        const Rect current = projectCard(e.project);
+        label(current.x+11,130,"CURRENT",Gold);
+    }
+    const Rect selection = projectCard(confirming ? e.pendingProject : e.row);
+    frame(selection.x,selection.y,selection.w,selection.h,Orange);
+    frame(selection.x+1,selection.y+1,selection.w-2,selection.h-2,Gold);
+    if (confirming) {
+        popup(e);
+        status(e);
+    } else {
+        box(0,140,Width,1,Border);
+        label(4,145,saving ? "D-PAD OR L/R  A SAVE  B BACK" : "D-PAD OR L/R  A OPEN  B BACK",Text);
+        if (e.toast) label(4,153,e.toast,Orange);
+    }
+    // Preview rendering borrows the regular viewport's geometry and frame caches.
+    e.redrawView = e.redrawPanels = true;
+}
+
 } // namespace
 
 void paint(Editor& e) {
+    if (e.menu == SaveProjectMenu || e.menu == LoadProjectMenu || e.menu == BundledProjectMenu ||
+        (e.menu == Confirm && (e.confirm == SaveToProject || e.confirm == LoadProject || e.confirm == LoadBundled))) {
+        projectBrowser(e);
+        return;
+    }
     const Rect v = viewport(e);
     Pose base[MaxObjects];
     // Preview poses only while rendering. Editing, undo and saving always
@@ -343,7 +451,8 @@ void paint(Editor& e) {
     }
     if (e.redrawPanels || e.redrawPoses) prepareGeometry(e.scene,e.redrawPanels);
     if (e.redrawView) {
-        e.stats = render(e.scene,v,e.mode,e.selection,e.objects,e.modal.active ? e.modal.axis : -1,e.modal.tool);
+        e.stats = render(e.scene,v,e.mode,e.selection,e.objects,!e.timeline || e.modal.active,
+                         e.modal.active ? e.modal.axis : -1,e.modal.tool);
         if (e.recenter) {
             centerCursor(e.scene,e.mode,e.selection,e.x,e.y);
             e.x = clamp(e.x,v.x+2,v.x+v.w-3);

@@ -1,17 +1,18 @@
 #include <tonc.h>
 
+#include "projects.hpp"
 #include "save.hpp"
 
 namespace nano {
 
-constexpr unsigned SlotSize = 16384;
+constexpr unsigned BankSize = 8192;
+constexpr int Banks = ProjectSlots+1;
 constexpr unsigned HeaderSize = 20;
-constexpr unsigned BaseVersion = 1;
-constexpr unsigned AnimationVersion = 2;
+constexpr unsigned FormatVersion = 3;
 constexpr unsigned HiddenBit = 128;
-constexpr unsigned MaxPayload = 16 + MaxObjects*(22 + MaxVertices*6 + MaxFaces*6 + 1 + MaxKeys*19);
-constexpr uint32_t Magic = 0x5344334E;
-static_assert(MaxPayload + HeaderSize <= SlotSize);
+constexpr unsigned MaxPayload = 16 + MaxObjects*(22 + MaxVertices*6 + MaxFaces*4 + 1 + MaxKeys*19);
+constexpr uint32_t ProjectMagic = 0x5044334E; // N3DP
+static_assert(MaxPayload + HeaderSize <= BankSize && Banks*BankSize == 32768 && MaxVertices <= 128);
 static EWRAM_BSS uint8_t buffer[MaxPayload];
 static EWRAM_BSS Scene pending;
 
@@ -20,8 +21,11 @@ static volatile uint8_t* const sram = reinterpret_cast<volatile uint8_t*>(0x0E00
 
 struct Writer {
     unsigned size = 0;
-    void byte(int value) { buffer[size++] = value; }
+    void byte(unsigned value) { buffer[size++] = value; }
     void half(int value) { byte(value); byte(uint16_t(value)>>8); }
+    void packed(uint32_t value) {
+        for (int shift=0; shift<32; shift+=8) byte(value>>shift);
+    }
     void point(Vertex p) { half(p.x); half(p.y); half(p.z); }
 };
 
@@ -39,21 +43,45 @@ struct Reader {
         const unsigned low = byte();
         return int16_t(low | (byte()<<8));
     }
+    uint32_t packed() {
+        uint32_t value = 0;
+        for (int shift=0; shift<32; shift+=8) value |= uint32_t(byte())<<shift;
+        return value;
+    }
     Vertex point() { return {int16_t(half()),int16_t(half()),int16_t(half())}; }
 };
 
-struct Slot {
+struct Record {
     uint32_t sequence = 0;
-    unsigned size = 0, version = 0;
+    unsigned offset = 0, size = 0;
+    int project = 0;
 };
 
-static uint32_t crc(const volatile uint8_t* data, unsigned size) {
-    uint32_t hash = 0xFFFFFFFF;
-    while (size--) {
-        hash ^= *data++;
-        for (int bit=0; bit<8; ++bit) hash = (hash>>1) ^ (0xEDB88320u & (0u-(hash&1)));
+struct Directory {
+    Record records[Banks];
+};
+
+struct CrcTable {
+    uint32_t values[256]{};
+    constexpr CrcTable() {
+        for (unsigned i=0; i<256; ++i) {
+            uint32_t value = i;
+            for (int bit=0; bit<8; ++bit) value = (value>>1) ^ (0xEDB88320u & (0u-(value&1)));
+            values[i] = value;
+        }
     }
-    return ~hash;
+};
+
+static constexpr CrcTable crcTable;
+
+static IWRAM_CODE uint32_t hashBytes(uint32_t hash, const volatile uint8_t* data, unsigned size) {
+    while (size--) hash = (hash>>8)^crcTable.values[(hash ^ *data++)&255];
+    return hash;
+}
+
+static uint32_t checksum(unsigned offset, const volatile uint8_t* data, unsigned size) {
+    const uint32_t hash = hashBytes(0xFFFFFFFF,sram+offset+4,12);
+    return ~hashBytes(hash,data,size);
 }
 
 static uint32_t word(unsigned offset) {
@@ -66,17 +94,35 @@ static void putWord(unsigned offset, uint32_t value) {
     for (unsigned i=0; i<4; ++i) sram[offset+i] = value>>(8*i);
 }
 
-static Slot check(unsigned offset) {
+static Record check(unsigned offset) {
+    if (word(offset) != ProjectMagic) return {};
     const unsigned size = word(offset+12);
     const uint32_t format = word(offset+4);
     const unsigned version = format&65535;
-    if (word(offset) != Magic || (format>>16) != HeaderSize ||
-        (version != BaseVersion && version != AnimationVersion) ||
-        size < 16 || size > MaxPayload || crc(sram+offset+HeaderSize,size) != word(offset+16)) return {};
-    return {word(offset+8),size,version};
+    const unsigned project = format>>24;
+    if (version != FormatVersion || ((format>>16)&255) != HeaderSize || !project || project > ProjectSlots ||
+        size < 16 || size > MaxPayload ||
+        checksum(offset,sram+offset+HeaderSize,size) != word(offset+16)) return {};
+    return {word(offset+8),offset,size,int(project)-1};
 }
 
 static bool newer(uint32_t a, uint32_t b) { return a != b && (a-b) < 0x80000000u; }
+
+static int newest(const Directory& directory, int project = -1) {
+    int best = -1;
+    for (int i=0; i<Banks; ++i) {
+        const Record& record = directory.records[i];
+        if (!record.size || (project >= 0 && record.project != project)) continue;
+        if (best < 0 || newer(record.sequence,directory.records[best].sequence)) best = i;
+    }
+    return best;
+}
+
+static Directory scan() {
+    Directory directory{};
+    for (int i=0; i<Banks; ++i) directory.records[i] = check(i*BankSize);
+    return directory;
+}
 
 static bool within(Vertex p, int low, int high) {
     return p.x >= low && p.x <= high && p.y >= low && p.y <= high && p.z >= low && p.z <= high;
@@ -87,10 +133,9 @@ static bool validPose(Pose pose) {
            within(pose.scale,16,1024);
 }
 
-static bool decode(unsigned offset, Slot slot, Scene& scene) {
-    if (!slot.size) return false;
-    for (unsigned i=0; i<slot.size; ++i) buffer[i] = sram[offset+HeaderSize+i];
-    Reader r{slot.size};
+static bool decode(Record record) {
+    for (unsigned i=0; i<record.size; ++i) buffer[i] = sram[record.offset+HeaderSize+i];
+    Reader r{record.size};
     pending = {};
     pending.camera.target = r.point();
     pending.camera.yaw = r.half();
@@ -100,8 +145,7 @@ static bool decode(unsigned offset, Slot slot, Scene& scene) {
     if ((active >= MaxObjects && active != 255) || count > MaxObjects || flags > 15 || reserved ||
         !within(pending.camera.target,-SceneLimit,SceneLimit) || pending.camera.yaw < 0 || pending.camera.yaw > 255 ||
         pending.camera.pitch < -59 || pending.camera.pitch > 59 ||
-        pending.camera.distance < MinDistance || pending.camera.distance > LegacyMaxDistance) return false;
-    if (pending.camera.distance > MaxDistance) pending.camera.distance = MaxDistance;
+        pending.camera.distance < MinDistance || pending.camera.distance > MaxDistance) return false;
     pending.active = active == 255 ? -1 : active;
     pending.orthographic = flags&1;
     pending.wire = flags&2;
@@ -128,45 +172,101 @@ static bool decode(unsigned offset, Slot slot, Scene& scene) {
         }
         for (unsigned f=0; f<faces; ++f) {
             Face& face = object.polygons[f];
-            face.count = r.byte();
-            face.color = r.byte();
-            if ((face.count != 3 && face.count != 4) || face.color >= 16) return false;
+            const uint32_t bits = r.packed();
+            for (int j=0; j<4; ++j) face.v[j] = (bits>>(j*7))&127;
+            face.count = face.v[3] == face.v[2] ? 3 : 4;
+            face.color = bits>>28;
             for (int j=0; j<face.count; ++j) {
-                face.v[j] = r.byte();
                 if (face.v[j] >= vertices) return false;
                 for (int k=0; k<j; ++k) if (face.v[k] == face.v[j]) return false;
             }
         }
-        if (slot.version == AnimationVersion) {
-            const unsigned keys = r.byte();
-            if (keys > MaxKeys) return false;
-            object.keyCount = keys;
-            int previous = -1;
-            for (unsigned k=0; k<keys; ++k) {
-                const int frame = r.byte();
-                const Pose pose{r.point(),r.point(),r.point()};
-                if (frame <= previous || frame >= AnimationFrames || !validPose(pose)) return false;
-                object.keys[k] = {pose,uint8_t(frame)};
-                previous = frame;
-            }
+        const unsigned keys = r.byte();
+        if (keys > MaxKeys) return false;
+        object.keyCount = keys;
+        int previous = -1;
+        for (unsigned k=0; k<keys; ++k) {
+            const int frame = r.byte();
+            const Pose pose{r.point(),r.point(),r.point()};
+            if (frame <= previous || frame >= AnimationFrames || !validPose(pose)) return false;
+            object.keys[k] = {pose,uint8_t(frame)};
+            previous = frame;
         }
     }
     if (!r.valid || r.offset != r.size ||
         (pending.active >= 0 && !pending.objects[pending.active].used)) return false;
+    return true;
+}
+
+static Record findDecodable(Directory directory, int project = -1) {
+    for (int index = newest(directory,project); index >= 0; index = newest(directory,project)) {
+        const Record record = directory.records[index];
+        if (decode(record)) return record;
+        directory.records[index] = {};
+    }
+    return {};
+}
+
+unsigned previewProjects(void (*drawProject)(int,Scene*)) {
+    const Directory directory = scan();
+    unsigned mask = 0;
+    for (int project=0; project<ProjectSlots; ++project) {
+        const bool found = findDecodable(directory,project).size != 0;
+        if (found) mask |= 1u<<project;
+        drawProject(project,found ? &pending : nullptr);
+    }
+    return mask;
+}
+
+void previewBundledProjects(void (*drawProject)(int,Scene*)) {
+    for (int project=0; project<BundledProjectCount; ++project) {
+        BundledProjects[project].open(pending);
+        drawProject(project,&pending);
+    }
+}
+
+bool loadScene(Scene& scene, int project) {
+    if (!findDecodable(scan(),project).size) return false;
     scene = pending;
     return true;
 }
 
-bool loadScene(Scene& scene) {
-    const Slot a = check(0), b = check(SlotSize);
-    if (b.size && (!a.size || newer(b.sequence,a.sequence))) {
-        return decode(SlotSize,b,scene) || decode(0,a,scene);
-    }
-    return decode(0,a,scene) || decode(SlotSize,b,scene);
+bool loadLatestScene(Scene& scene, int& project) {
+    const Record record = findDecodable(scan());
+    if (!record.size) return false;
+    scene = pending;
+    project = record.project;
+    return true;
 }
 
-bool saveScene(const Scene& scene) {
-    asm volatile("" : : "r"(SaveType));
+static bool writeRecord(unsigned offset, int project, uint32_t sequence, unsigned size) {
+    const uint32_t format = ((project+1)<<24)|(HeaderSize<<16)|FormatVersion;
+    putWord(offset,0);
+    putWord(offset+4,format);
+    putWord(offset+8,sequence);
+    putWord(offset+12,size);
+    const uint32_t hash = checksum(offset,buffer,size);
+    putWord(offset+16,hash);
+    for (unsigned i=0; i<size; ++i) sram[offset+HeaderSize+i] = buffer[i];
+    if (word(offset+4) != format || word(offset+8) != sequence || word(offset+12) != size ||
+        word(offset+16) != hash || checksum(offset,sram+offset+HeaderSize,size) != hash) return false;
+    putWord(offset,ProjectMagic);
+    return word(offset) == ProjectMagic;
+}
+
+static int spareBank(const Directory& directory) {
+    unsigned live = 0;
+    for (int project=0; project<ProjectSlots; ++project) live |= objectBit(newest(directory,project));
+    int oldest = -1;
+    for (int i=0; i<Banks; ++i) {
+        if (live&objectBit(i)) continue;
+        if (!directory.records[i].size) return i;
+        if (oldest < 0 || newer(directory.records[oldest].sequence,directory.records[i].sequence)) oldest = i;
+    }
+    return oldest;
+}
+
+static unsigned encode(const Scene& scene) {
     Writer w;
     w.point(scene.camera.target);
     w.half(scene.camera.yaw);
@@ -175,11 +275,7 @@ bool saveScene(const Scene& scene) {
     w.byte(scene.active);
     w.byte(scene.orthographic | (scene.wire<<1) | (scene.grid<<2) | (scene.hideAxes<<3));
     int count = 0;
-    unsigned version = BaseVersion;
-    for (const Object& object : scene.objects) {
-        count += object.used;
-        if (object.used && object.keyCount) version = AnimationVersion;
-    }
+    for (const Object& object : scene.objects) count += object.used;
     w.byte(count);
     w.byte(0);
     for (int i=0; i<MaxObjects; ++i) {
@@ -195,35 +291,32 @@ bool saveScene(const Scene& scene) {
         for (int v=0; v<object.vertices; ++v) w.point(object.points[v]);
         for (int f=0; f<object.faces; ++f) {
             const Face& face = object.polygons[f];
-            w.byte(face.count);
-            w.byte(face.color);
-            for (int j=0; j<face.count; ++j) w.byte(face.v[j]);
+            // The fourth index repeats the third for triangles. A real quad
+            // always has four distinct indices.
+            const uint32_t fourth = face.v[face.count == 3 ? 2 : 3];
+            w.packed((uint32_t(face.color)<<28)|(fourth<<21)|
+                     (uint32_t(face.v[2])<<14)|(uint32_t(face.v[1])<<7)|face.v[0]);
         }
-        if (version == AnimationVersion) {
-            w.byte(object.keyCount);
-            for (int k=0; k<object.keyCount; ++k) {
-                const Keyframe& key = object.keys[k];
-                w.byte(key.frame);
-                w.point(key.pose.position);
-                w.point(key.pose.angle);
-                w.point(key.pose.scale);
-            }
+        w.byte(object.keyCount);
+        for (int k=0; k<object.keyCount; ++k) {
+            const Keyframe& key = object.keys[k];
+            w.byte(key.frame);
+            w.point(key.pose.position);
+            w.point(key.pose.angle);
+            w.point(key.pose.scale);
         }
     }
-    const Slot a = check(0), b = check(SlotSize);
-    const bool useB = a.size && (!b.size || !newer(b.sequence,a.sequence));
-    const int offset = useB ? SlotSize : 0;
-    const uint32_t sequence = 1+(useB ? a.sequence : b.sequence);
-    putWord(offset,0);
-    putWord(offset+4,(HeaderSize<<16)|version);
-    putWord(offset+8,sequence);
-    putWord(offset+12,w.size);
-    const uint32_t checksum = crc(buffer,w.size);
-    putWord(offset+16,checksum);
-    for (unsigned i=0; i<w.size; ++i) sram[offset+HeaderSize+i] = buffer[i];
-    if (crc(sram+offset+HeaderSize,w.size) != checksum) return false;
-    putWord(offset,Magic);
-    return check(offset).size == w.size;
+    return w.size;
+}
+
+bool saveScene(const Scene& scene, int project) {
+    asm volatile("" : : "r"(SaveType));
+    if (project < 0 || project >= ProjectSlots) return false;
+    const Directory directory = scan();
+    const int latest = newest(directory);
+    const uint32_t sequence = latest < 0 ? 1 : directory.records[latest].sequence+1;
+    const int bank = spareBank(directory);
+    return bank >= 0 && writeRecord(bank*BankSize,project,sequence,encode(scene));
 }
 
 } // namespace nano

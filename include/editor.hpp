@@ -15,13 +15,16 @@ constexpr int FullscreenCursorBottom = FullscreenFooterTop-CrosshairRadius-1;
 
 enum Action : uint8_t {
     MoveTool, RotateTool, ScaleTool, AddMenu, Duplicate, DeleteTool, MeshMenu, Extrude, Subdivide,
-    Merge, ColorMenu, Undo, Redo, Center, Load, Save, NewEmpty, OpenSample, OpenShowcase, OpenWalker, Solid, Projection,
+    Merge, ColorMenu, Undo, Redo, Center, Load, Save, NewEmpty, Solid, Projection,
     GridToggle, AxesToggle, ToolbarToggle, HierarchyToggle, Fullscreen, Diagnostics, ObjectRow, ToggleHidden, PrimitiveRow,
-    ModeRow, ColorRow, ConfirmYes, ConfirmNo, OpenTimeline, AddKey, DeleteKey, OpenAnimatedShowcase,
-    OpenDeepSpaceNine
+    ModeRow, ColorRow, ConfirmYes, ConfirmNo, OpenTimeline, AddKey, DeleteKey, SoundToggle,
+    MusicToggle, ProjectRow, SaveToProject, LoadProject, OpenBundled, LoadBundled
 };
 
-enum Menu : uint8_t { Closed, Tools, Hierarchy, ViewMenu, FileMenu, Add, Mesh, Palette, Confirm, Animation };
+enum Menu : uint8_t {
+    Closed, Tools, Hierarchy, ViewMenu, FileMenu, Add, Mesh, Palette, Confirm, Animation,
+    SaveProjectMenu, LoadProjectMenu, BundledProjectMenu
+};
 
 struct Modal {
     Object before;
@@ -47,8 +50,12 @@ struct Editor {
     Action confirm;
     Transform property;
     int row, scroll, x, y, fps;
+    int project, pendingProject;
+    unsigned occupiedProjects;
     bool toolbar, hierarchy, fullscreen, diagnostics, recenter, redrawView, redrawPanels;
     bool timeline, playing, redrawPoses;
+    bool menuRightPending;
+    bool projectBrowserDirty;
     uint8_t frame;
     unsigned playedAt;
 };

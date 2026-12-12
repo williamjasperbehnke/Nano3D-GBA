@@ -7,7 +7,7 @@ TONC := $(DEVKITPRO)/libtonc
 ARCH := -mcpu=arm7tdmi -mthumb -mthumb-interwork
 CXXFLAGS := $(ARCH) -O2 -g -std=c++17 -Wall -Wextra -Wshadow -fno-exceptions -fno-rtti -fno-threadsafe-statics -ffunction-sections -fdata-sections -MMD -MP
 CPPFLAGS := -Iinclude -isystem $(TONC)/include
-OBJECTS := $(patsubst src/%.cpp,build/%.o,$(wildcard src/*.cpp))
+OBJECTS := $(patsubst src/%.cpp,build/%.o,$(wildcard src/*.cpp)) build/audio_assets.o
 
 .PHONY: all clean test
 all: Nano3D.gba
@@ -15,6 +15,8 @@ build:
 	mkdir -p $@
 build/%.o: src/%.cpp Makefile | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+build/audio_assets.o: src/audio_assets.S $(wildcard assets/audio/*.pcm) Makefile | build
+	$(CXX) $(ARCH) -c $< -o $@
 build/Nano3D.elf: $(OBJECTS)
 	$(CXX) $(ARCH) -specs=gba.specs -Wl,-Map,build/Nano3D.map $^ -L$(TONC)/lib -ltonc -o $@
 Nano3D.gba: build/Nano3D.elf

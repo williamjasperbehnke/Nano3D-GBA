@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import argparse
+from array import array
 from contextlib import contextmanager
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import wave
 
 from smoke import A, B, DOWN, Game, L, LEFT, R, RIGHT, ROOT, SELECT, START, UP, build_runner
+from export_obj import at_frame, read_scene
 
 FRAME_BYTES = 240 * 160 * 3
+AUDIO_RATE = 48000
+AUDIO_FRAME_BYTES = (AUDIO_RATE // 30)*4
 
 
 class Recording(Game):
@@ -69,6 +74,7 @@ def build_roadster(game: Recording):
     with game.cut():
         game.run(65)
     game.run(35)
+    game.chapter("Build the roadster")
     # Start with the chassis.
     game.file(2)
     game.menu(row=3)
@@ -194,10 +200,15 @@ def build_roadster(game: Recording):
     with game.cut():
         game.menu(tab=2, row=1)  # Restore perspective for the final view.
 
-    game.save("roadster")
+    game.chapter("Save and load a cartridge project")
+    game.project_picker(0,1)
+    game.run(55)
+    game.tap(A)  # Save to empty Project 2. Project 1 holds the sample.
+    game.run(45)
+    game.commands.append(f"save {game.directory / 'roadster.sav'}")
     game.file(2)
     game.run(32)
-    game.file(1)
+    game.load(1)
     game.run(62)
     game.menu(tab=2, row=5)
     game.run(48, L | LEFT)
@@ -258,8 +269,18 @@ def toggle_component(game: Recording, slot: int, name: str) -> None:
 
 
 def inspect_aster(game: Recording) -> None:
-    game.chapter("Aster Interceptor")
-    game.file(4)
+    game.chapter("Bundled projects and Aster Interceptor")
+    game.menu(tab=3,row=3)
+    game.run(90)
+    game.shot("bundled-projects")
+    for index, direction in enumerate((RIGHT,RIGHT,LEFT,LEFT)):
+        game.tap(direction)
+        game.run(48)
+        game.shot(f"bundled-navigation-{index}")
+    game.tap(A)
+    game.tap(DOWN)
+    game.tap(A)
+    game.run(24)
     game.run(105)
     game.shot("aster-loaded")
 
@@ -288,8 +309,9 @@ def inspect_aster(game: Recording) -> None:
     with game.cut():
         game.menu(tab=2, row=7)
     game.run(23)
-    toggle_component(game, 1, "canopy")
-    toggle_component(game, 1, "canopy-restored")
+    with game.cut():
+        toggle_component(game, 1, "canopy")
+        toggle_component(game, 1, "canopy-restored")
     game.menu(tab=1, row=4)
     game.run(60)
     game.shot("aster-engine-selected")
@@ -341,17 +363,15 @@ def inspect_aster(game: Recording) -> None:
     game.run(110)
     game.shot("aster-orbit")
     with game.cut():
-        game.save("aster-verification")
+        game.save_to(2,occupied=False)
+        game.commands.append(f"save {game.directory / 'aster-verification.sav'}")
 
 
 def edit_aster_group(game: Recording) -> None:
-    with game.cut():
-        game.file(4)
-        game.menu(tab=2, row=5)  # Return to the docked view.
-        game.run(8, L | LEFT)
-        game.run(8, L | UP)
-        game.tap(L | R | UP)
     game.chapter("Edit multiple objects")
+    game.menu(tab=2, row=5)  # Keep Aster open and return to the docked view.
+    game.run(18,L | RIGHT)
+    game.run(11,L | UP)
     game.run(40)
     game.tap(START)
     game.tap(RIGHT)  # Scene.
@@ -380,7 +400,7 @@ def edit_aster_group(game: Recording) -> None:
     game.run(63)
     game.shot("wings-moved")
     with game.cut():
-        game.save("wings-moved")
+        game.save("wings-moved",slot=2)
 
     game.tap(START)
     game.tap(DOWN, 6)
@@ -399,10 +419,9 @@ def animate_aster(game: Recording) -> None:
     game.tap(A)
     game.run(42)
 
-    game.tap(SELECT)  # Key both starting poses at frame 1.
     game.run(64)
     game.shot("wings-rest-key")
-    game.tap(RIGHT, 15)
+    game.tap(RIGHT, 8)  # Insert a pose between two of the preset keys.
     game.run(35)
     game.tap(START)
     game.tap(DOWN, 2)  # Scale pose.
@@ -424,27 +443,55 @@ def animate_aster(game: Recording) -> None:
     game.shot("wings-playing")
     game.run(150)  # Preview a full loop from the second key.
     with game.cut():
-        game.menu(row=7)  # Save to cartridge from the timeline.
-        game.run(26)
+        game.save_to(slot=2,timeline=True)
         game.commands.append(f"save {game.directory / 'wing-animation.sav'}")
-        game.tap(B)
 
     game.chapter("Animated Aster flight")
-    game.tap(START)
-    game.tap(LEFT)  # Wrap straight to File.
-    game.tap(UP, 2)  # Wrap past Deep Space Nine to Open animated Aster.
-    game.run(40)
-    game.tap(A)
-    game.tap(DOWN)
+    game.menu(row=5)  # Undo the extra wing key so the preset flight plays again.
+    game.run(28)
+    game.tap(UP,3)  # Focus the hull's timeline.
+    game.tap(L | R | DOWN)  # Fit the full flight in the shorter timeline viewport.
     game.tap(A)
     game.run(142)
     game.shot("flight-first")
     game.run(123)
     game.shot("flight-second")
     game.run(245)
-    if game.capture:
-        game.commands.append("stop-recording")
-        game.capture = False
+
+
+def inspect_projects(game: Recording) -> None:
+    game.tap(B)
+    game.chapter("Browse all three cartridge projects")
+    game.menu(tab=3,row=1)
+    game.run(75)
+    game.tap(R)
+    game.run(60)
+    game.tap(R)
+    game.run(65)
+    game.shot("cartridge-projects")
+
+    game.tap(B)
+    game.chapter("Music and sound settings")
+    game.tap(DOWN,4)  # Demonstrate the music toggle while sound effects continue.
+    game.run(45)
+    game.tap(A)
+    game.run(40)
+    game.tap(START)
+    game.tap(L)
+    game.tap(UP,2)
+    game.run(36)
+    game.tap(A)
+    game.run(46)
+
+    game.chapter("Deep Space Nine")
+    game.bundle(2)
+    game.run(85)
+    game.menu(tab=2,row=5)
+    game.run(64,L | RIGHT)
+    game.run(115)
+    game.shot("station")
+    with game.cut():
+        game.save("station-verification",slot=2)
 
 
 def validate_scene(game: Recording):
@@ -461,6 +508,19 @@ def validate_scene(game: Recording):
     }, wheels
     assert all(wheel.kind == 3 and wheel.position[2] == 128 and wheel.angle == (0, 64, 0)
                and wheel.scale == (128, 128, 64) and not wheel.hidden for wheel in wheels), wheels
+    cartridge = (game.directory / "wing-animation.sav").read_bytes()
+    assert [mesh.kind for mesh in read_scene(cartridge,1).meshes] == [0,5,4]
+    assert read_scene(cartridge,2).meshes == game.scene("roadster").meshes
+    assert read_scene(cartridge,3).meshes == game.scene("wing-animation").meshes
+    assert [mesh.kind for mesh in game.scene("station-verification").meshes] == [13,14,15,16,16,16]
+    def selected_card(name: str):
+        pixels = (game.directory / f"{name}.ppm").read_bytes().split(b"\n",3)[3]
+        points = ((26*240+x)*3 for x in (6,84,162))
+        return [i for i,pos in enumerate(points) if pixels[pos:pos+3] == bytes((255,165,66))]
+
+    assert selected_card("bundled-projects") == [0]
+    assert [selected_card(f"bundled-navigation-{i}") for i in range(4)] == [[1],[2],[1],[0]]
+    assert selected_card("cartridge-projects") == [2]
     aster = game.scene("aster-verification")
     assert [mesh.kind for mesh in aster.meshes] == [6, 7, 8, 8, 9, 9], aster
     assert all(not mesh.hidden and mesh.angle == (0, 0, 0) for mesh in aster.meshes)
@@ -470,14 +530,15 @@ def validate_scene(game: Recording):
         x, y, z = original.position
         assert raised.position == (x, y, z+384)
     keyed = game.scene("wing-animation").meshes
-    assert [len(mesh.keys) for mesh in keyed] == [0, 0, 2, 2, 0, 0]
+    assert [len(mesh.keys) for mesh in keyed] == [4, 4, 5, 5, 4, 4]
     assert keyed[:2] == aster.meshes[:2] and keyed[4:] == aster.meshes[4:]
     for wing, original in zip(keyed[2:4], aster.meshes[2:4]):
-        first, second = wing.keys
-        assert (first.frame, second.frame) == (0, 15)
-        assert first.position == second.position == wing.position == original.position
-        assert first.scale == wing.scale == original.scale == (256, 256, 256)
-        assert second.scale == (384, 256, 256)
+        assert [key.frame for key in wing.keys] == [0, 8, 15, 30, 45]
+        key = wing.keys[1]
+        base = at_frame(original,8)
+        assert (key.position, key.angle) == (base.position, base.angle)
+        assert key.scale == (384, 256, 256)
+        assert wing.keys[:1]+wing.keys[2:] == original.keys
 
     def viewport(name: str, bottom: int = 139) -> bytes:
         data = (game.directory / f"{name}.ppm").read_bytes().split(b"\n", 3)[3]
@@ -536,27 +597,63 @@ def validate_scene(game: Recording):
     assert wings == viewport("wings-restored")
 
 
+def kept_ranges(game: Recording, frames: int):
+    first = 0
+    for cut_start, cut_end in [*game.cuts,(frames,frames)]:
+        if first < cut_start:
+            yield first, cut_start
+        first = cut_end
+
+
+def edit_audio(footage: Path, frames: int, ranges: list[tuple[int,int]]) -> Path:
+    source = footage.with_suffix(".rgb.pcm")
+    target = footage.with_suffix(".wav")
+    if abs(source.stat().st_size-frames*AUDIO_FRAME_BYTES) > 2*AUDIO_FRAME_BYTES:
+        raise ValueError("mGBA audio and video capture lengths differ")
+    with source.open("rb") as raw, wave.open(str(target),"wb") as output:
+        output.setnchannels(2)
+        output.setsampwidth(2)
+        output.setframerate(AUDIO_RATE)
+        for first, end in ranges:
+            raw.seek(first*AUDIO_FRAME_BYTES)
+            size = (end-first)*AUDIO_FRAME_BYTES
+            pcm = array("h",raw.read(size).ljust(size,b"\0"))
+            # Soften audio splices without moving cues relative to button presses.
+            fade = min(AUDIO_RATE//125,len(pcm)//4)
+            for index in range(fade):
+                for channel in range(2):
+                    start = 2*index+channel
+                    tail = len(pcm)-2*(index+1)+channel
+                    pcm[start] = int(pcm[start]*index/fade)
+                    pcm[tail] = int(pcm[tail]*index/fade)
+            if sys.byteorder != "little":
+                pcm.byteswap()
+            output.writeframes(pcm.tobytes())
+    return target
+
+
 def encode(game: Recording, output: Path):
     footage = game.directory / "gameplay.rgb"
     expected_frames = game.recorded_frames // 2
     if footage.stat().st_size != expected_frames * FRAME_BYTES:
         raise ValueError("mGBA capture length does not match the scripted inputs")
+    ranges = list(kept_ranges(game,expected_frames))
+    soundtrack = edit_audio(footage,expected_frames,ranges)
     command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo",
                "-pix_fmt", "rgb24", "-video_size", "240x160", "-framerate", "30", "-i", "pipe:0",
-               "-vf", "scale=960:640:flags=neighbor", "-an", "-pix_fmt", "yuv420p",
+               "-i",str(soundtrack),"-vf", "scale=960:640:flags=neighbor", "-pix_fmt", "yuv420p",
+               "-c:a","aac","-b:a","160k","-af","volume=1.6",
                "-c:v", "libx264", "-crf", "18", "-movflags", "+faststart", str(output)]
     with footage.open("rb") as source, subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
-        first = 0
-        for cut_start, cut_end in [*game.cuts, (expected_frames, expected_frames)]:
+        for first, end in ranges:
             source.seek(first*FRAME_BYTES)
-            left = (cut_start-first)*FRAME_BYTES
+            left = (end-first)*FRAME_BYTES
             while left:
                 block = source.read(min(left, 1024*1024))
                 if not block:
                     raise ValueError("mGBA capture ended within a kept section")
                 encoder.stdin.write(block)
                 left -= len(block)
-            first = cut_end
         encoder.stdin.close()
         if encoder.wait() != 0:
             raise subprocess.CalledProcessError(encoder.returncode, command)
@@ -569,6 +666,10 @@ def record(directory: Path, output: Path, capture: bool):
     inspect_aster(game)
     edit_aster_group(game)
     animate_aster(game)
+    inspect_projects(game)
+    if game.capture:
+        game.commands.append("stop-recording")
+        game.capture = False
     game.execute(build_runner())
     validate_scene(game)
     subprocess.run([sys.executable, str(ROOT / "tools/export_obj.py"),

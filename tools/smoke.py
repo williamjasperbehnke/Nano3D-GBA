@@ -13,7 +13,8 @@ import sys
 import tempfile
 import zlib
 
-from export_obj import HEADER, LEGACY_MAX_DISTANCE, MAX_DISTANCE, SLOT_SIZE, at_frame, read_scene, sine, world
+from export_obj import (FORMAT_VERSION, HEADER, MAX_DISTANCE, MAX_PAYLOAD, PROJECT_BANK_SIZE, PROJECT_SLOTS,
+                        at_frame, read_scene, sine, world)
 
 ROOT = Path(__file__).resolve().parents[1]
 A, B, SELECT, START, RIGHT, LEFT, UP, DOWN, R, L = (1 << bit for bit in range(10))
@@ -50,12 +51,40 @@ class Game:
             self.tap(A)
             self.run(24)
 
+    def bundle(self, index: int):
+        self.menu(tab=3,row=3)
+        self.run(90)
+        self.tap(RIGHT,index)
+        self.tap(A)
+        self.tap(DOWN)
+        self.tap(A)
+        self.run(24)
+
     def shot(self, name: str):
         self.commands.append(f"shot {self.directory / (name + '.ppm')}")
 
-    def save(self, name: str):
-        self.file(0)
+    def project_picker(self, row: int, slot: int = 0, timeline: bool = False):
+        self.menu(tab=0 if timeline else 3,row=row)
+        self.run(55)
+        self.tap(RIGHT,slot)
+
+    def load(self, slot: int = 0):
+        self.project_picker(1,slot)
+        self.tap(A)
+        self.tap(DOWN)
+        self.tap(A)
+        self.run(28)
+
+    def save_to(self, slot: int = 0, occupied: bool = True, timeline: bool = False):
+        self.project_picker(7 if timeline else 0,slot,timeline)
+        self.tap(A)
+        if occupied:
+            self.tap(DOWN)
+            self.tap(A)
         self.run(24)
+
+    def save(self, name: str, slot: int = 0):
+        self.save_to(slot)
         self.commands.append(f"save {self.directory / (name + '.sav')}")
 
     def scene(self, name: str):
@@ -87,7 +116,7 @@ def workflow(runner: Path, directory: Path):
     game = Game(directory)
     game.run(100)
     game.shot("viewport")
-    game.save("sample")
+    game.commands.append(f"save {directory / 'sample.sav'}")  # Project 1 is seeded at boot.
     game.file(2)
     game.menu(row=3)
     game.tap(A)  # Add cube.
@@ -115,7 +144,7 @@ def workflow(runner: Path, directory: Path):
     game.shot("edited")
     game.save("edited")
     game.file(2)
-    game.file(1)  # Load through the project menu.
+    game.load()  # Load through the cartridge browser.
     game.save("loaded")
     game.commands.append("reset")
     game.run(80)
@@ -149,7 +178,7 @@ def workflow(runner: Path, directory: Path):
     assert viewed.meshes == edited.meshes
 
     damaged = bytearray((directory / "rebooted.sav").read_bytes())
-    newest = 0 if game.scene("rebooted").sequence % 2 else 16384
+    newest = game.scene("rebooted").offset
     damaged[newest + 20] ^= 1
     assert read_scene(damaged).sequence == game.scene("loaded").sequence
     (directory / "damaged.sav").write_bytes(damaged)
@@ -238,15 +267,114 @@ def mesh_and_capacity(runner: Path, directory: Path):
           "object limits, hierarchy selection, duplication, and deletion.")
 
 
+def save_fixture(payload: bytes) -> bytes:
+    prefix = struct.pack("<HHII",FORMAT_VERSION,HEADER.size|(1<<8),1,len(payload))
+    record = b"N3DP" + prefix + struct.pack("<I",zlib.crc32(payload,zlib.crc32(prefix))) + payload
+    return record.ljust((PROJECT_SLOTS+1)*PROJECT_BANK_SIZE,b"\xff")
+
+
+def project_slots(runner: Path, directory: Path):
+    # Each mesh uses its entire allocation, including eight animation keys.
+    payload = bytearray(struct.pack("<6h4B",0,0,0,0,0,2250,255,8,6,0))
+    pose = struct.pack("<9h",0,0,0,0,0,0,256,256,256)
+    quad = struct.pack("<I",(3<<21)|(2<<14)|(1<<7))
+    for i in range(6):
+        payload += bytes((i|128,0,96,144)) + pose + bytes(96*6)
+        payload += quad*144 + bytes((8,))
+        for frame in range(8):
+            payload += bytes((frame,)) + pose
+    fixture = directory / "full-project.sav"
+    fixture.write_bytes(save_fixture(payload))
+    original = read_scene(fixture.read_bytes())
+
+    game = Game(directory)
+    game.run(65)
+    game.menu(tab=3,row=0)  # Save to cartridge.
+    game.run(55)
+    game.tap(R)
+    game.tap(A)  # Empty Project 2 should save directly.
+    game.run(35)
+    game.commands.append(f"save {directory / 'two-full-projects.sav'}")
+    game.bundle(0)
+    game.save("project-two-aster",slot=1)
+
+    game.menu(tab=3,row=0)
+    game.run(55)
+    game.tap(A)  # Existing Project 1 requires confirmation.
+    game.tap(A)  # Keep editing.
+    game.tap(START)
+    game.commands.append(f"save {directory / 'project-overwrite-cancel.sav'}")
+    game.load()
+    game.save("project-one-opened")
+    game.load(1)
+    game.save("project-two-opened",slot=1)
+    game.menu(tab=3,row=0)
+    game.run(55)
+    game.tap(A)
+    game.tap(DOWN)
+    game.tap(A)
+    game.run(45)
+    game.commands.append(f"save {directory / 'project-overwrite-confirmed.sav'}")
+    game.execute(runner,fixture)
+
+    full = (directory / "two-full-projects.sav").read_bytes()
+    assert read_scene(full,1).meshes == read_scene(full,2).meshes == original.meshes
+    assert read_scene(full).project == 2
+    updated = (directory / "project-two-aster.sav").read_bytes()
+    assert (directory / "project-overwrite-cancel.sav").read_bytes() == updated
+    assert read_scene(updated,1).meshes == original.meshes and len(read_scene(updated,2).meshes[0].keys) == 4
+    assert game.scene("project-one-opened").project == 1
+    assert game.scene("project-one-opened").meshes == original.meshes
+    aster = read_scene(updated,2).meshes
+    assert game.scene("project-two-opened").project == 2 and game.scene("project-two-opened").meshes == aster
+    replaced = (directory / "project-overwrite-confirmed.sav").read_bytes()
+    assert read_scene(replaced).project == 1
+    assert read_scene(replaced,1).meshes == read_scene(replaced,2).meshes == aster
+
+    corrupted = bytearray(updated)
+    newest = read_scene(updated)
+    corrupted[newest.offset+7] ^= 3  # Even a project-number change fails the checksum.
+    damaged = directory / "project-update-damaged.sav"
+    damaged.write_bytes(corrupted)
+    assert read_scene(corrupted,2).meshes == original.meshes
+    game.run(65)
+    game.save("project-fallback",slot=1)
+    game.execute(runner,damaged)
+    fallback = game.scene("project-fallback")
+    assert fallback.project == 2 and fallback.meshes == original.meshes
+
+    obj = directory / "second-project.obj"
+    subprocess.run([sys.executable,str(ROOT / "tools/export_obj.py"),str(directory / "project-two-aster.sav"),
+                    str(obj),"--project","2"],check=True)
+    assert "\no Hull_01\n" in obj.read_text()
+
+    game.run(75)
+    game.menu(tab=3,row=0)
+    game.run(70)
+    game.tap(L)  # Wrap left from Project 1 to Project 3.
+    game.tap(A)
+    game.run(90)
+    game.commands.append(f"save {directory / 'three-full-projects.sav'}")
+    game.execute(runner,directory / "two-full-projects.sav")
+    result = (directory / "three-full-projects.sav").read_bytes()
+    for project in range(1,PROJECT_SLOTS+1):
+        scene = read_scene(result,project)
+        assert scene.meshes == original.meshes
+        assert HEADER.unpack_from(result,scene.offset)[1:5:3] == (FORMAT_VERSION,MAX_PAYLOAD)
+    assert read_scene(result).project == 3
+    print("Verified three full-size projects, slot switching, overwrite confirmation, and recovery.")
+
+
 def near_clip(runner: Path, directory: Path):
     data = bytearray((directory / "rebooted.sav").read_bytes())
     scene = read_scene(data)
-    offset = 0 if scene.sequence % 2 else SLOT_SIZE
+    offset = scene.offset
     _, _, _, _, length, _ = HEADER.unpack_from(data, offset)
     begin = offset + HEADER.size
     distance = 520
     struct.pack_into("<h", data, begin + 10, distance)
-    struct.pack_into("<I", data, offset + 16, zlib.crc32(data[begin:begin + length]))
+    seed = zlib.crc32(data[offset+4:offset+16])
+    struct.pack_into("<I", data, offset + 16, zlib.crc32(data[begin:begin + length], seed))
     fixture = directory / "near-plane-input.sav"
     fixture.write_bytes(data)
     scene = read_scene(data)
@@ -352,7 +480,7 @@ def showcase_and_overlays(runner: Path, directory: Path):
     game.tap(A)
     game.shot("face-border")
 
-    game.file(4)
+    game.bundle(0)
     game.run(33, LEFT)
     game.run(155)
     game.shot("aster-front")
@@ -419,7 +547,7 @@ def visibility_and_walker(runner: Path, directory: Path):
     game.menu(row=7)
     game.save("show-redo")
 
-    game.file(5)
+    game.bundle(1)
     game.run(155)
     game.shot("bastion-walker")
     game.save("bastion-walker")
@@ -453,20 +581,7 @@ def visibility_and_walker(runner: Path, directory: Path):
                     str(directory / "hidden.sav"), str(hidden_obj)], check=True)
     assert hidden_obj.read_text().count("\nf ") == 6
 
-    data = bytearray((directory / "sample.sav").read_bytes())
-    _, _, _, _, length, _ = HEADER.unpack_from(data)
-    begin = HEADER.size
-    struct.pack_into("<h", data, begin + 10, LEGACY_MAX_DISTANCE)
-    struct.pack_into("<I", data, 16, zlib.crc32(data[begin:begin + length]))
-    legacy = directory / "legacy-zoom.sav"
-    legacy.write_bytes(data)
-    assert read_scene(data).camera[2] == LEGACY_MAX_DISTANCE
-    game.run(65)
-    game.save("legacy-reloaded")
-    game.execute(runner, legacy)
-    assert game.scene("legacy-reloaded").camera[2] == MAX_DISTANCE
-    assert game.scene("legacy-reloaded").meshes == game.scene("sample").meshes
-    print("Verified object visibility, undo/redo, legacy zoom recovery, and Bastion's 1,112-triangle export.")
+    print("Verified object visibility, undo/redo, and Bastion's 1,112-triangle export.")
 
 def depth_and_toolbar(runner: Path, directory: Path):
     # Two planes cover the same screen rectangle and pass through one another.
@@ -478,10 +593,9 @@ def depth_and_toolbar(runner: Path, directory: Path):
         for x, y, z in [(-470, tilt, -340), (470, -tilt, -340),
                         (470, -tilt, 340), (-470, tilt, 340)]:
             payload.extend(struct.pack("<3h", x, y, z))
-        payload.extend(bytes((4, material, 0, 1, 2, 3)))
-    header = HEADER.pack(b"N3DS", 1, HEADER.size, 1, len(payload), zlib.crc32(payload))
+        payload.extend(struct.pack("<IB",(material<<28)|(3<<21)|(2<<14)|(1<<7),0))
     fixture = directory / "crossing-planes.sav"
-    fixture.write_bytes((header + payload).ljust(2 * SLOT_SIZE, b"\xff"))
+    fixture.write_bytes(save_fixture(payload))
 
     game = Game(directory)
     game.run(85)
@@ -509,9 +623,8 @@ def depth_and_toolbar(runner: Path, directory: Path):
     # A single selected face must render exactly like the same selected
     # object, including where an unrelated face covers part of its outline.
     payload[12] = 0
-    header = HEADER.pack(b"N3DS", 1, HEADER.size, 1, len(payload), zlib.crc32(payload))
     border_fixture = directory / "partially-occluded-face.sav"
-    border_fixture.write_bytes((header + payload).ljust(2 * SLOT_SIZE, b"\xff"))
+    border_fixture.write_bytes(save_fixture(payload))
     game.run(80)
     game.shot("outline-object")
     game.tap(SELECT)
@@ -643,8 +756,7 @@ def animation_workflow(runner: Path, directory: Path):
     game.menu(row=5)
     game.menu(row=6)
     game.menu(row=5)
-    game.menu(row=7)
-    game.run(25)
+    game.save_to(timeline=True)
     game.commands.append(f"save {directory / 'animation.sav'}")
     game.tap(LEFT, 7)
     game.shot("timeline-between")
@@ -659,16 +771,18 @@ def animation_workflow(runner: Path, directory: Path):
     game.commands.append("reset")
     game.run(65)
     game.menu(row=8)
-    game.menu(row=7)
-    game.run(25)
+    game.save_to(timeline=True)
     game.commands.append(f"save {directory / 'animation-reloaded.sav'}")
     game.tap(B)
 
-    game.file(6)  # Animated Aster starts on the timeline with playback running.
+    game.bundle(0)  # The single preset opens in the editor with its flight track.
+    game.save("aster-with-flight")
+    game.menu(row=8)
+    game.shot("aster-rest")
+    game.tap(A)
     game.run(45)
     game.shot("aster-flight")
-    game.menu(row=7)
-    game.run(28)
+    game.save_to(timeline=True)
     game.commands.append(f"save {directory / 'aster-flight.sav'}")
     game.execute(runner)
 
@@ -680,7 +794,9 @@ def animation_workflow(runner: Path, directory: Path):
         (512, 0, 256), (0, 0, 240), (256, 384, 256))
     assert game.scene("animation-reloaded").meshes == authored.meshes
     flight = game.scene("aster-flight")
-    assert len(flight.meshes) == 6 and all(len(part.keys) == 4 for part in flight.meshes)
+    assert flight.meshes == game.scene("aster-with-flight").meshes
+    assert len(flight.meshes) == 6 and all([key.frame for key in part.keys] == [0, 15, 30, 45]
+                                          for part in flight.meshes)
 
     def screenshot(name: str):
         return (directory / (name + ".ppm")).read_bytes().split(b"\n", 3)[3]
@@ -697,6 +813,7 @@ def animation_workflow(runner: Path, directory: Path):
     initial_play, advanced, looped = map(marker, ("timeline-playing", "timeline-advanced", "timeline-loop"))
     assert advanced > initial_play + 20 and abs(looped-initial_play) <= 8, (initial_play, advanced, looped)
     view = slice(35*720, 115*720)
+    assert screenshot("aster-rest")[view] != screenshot("aster-flight")[view]
     first, between, last = (screenshot(name)[view] for name in (
         "timeline-first", "timeline-between", "timeline-last"))
     assert len({first, between, last}) == 3
@@ -738,17 +855,69 @@ def stress(runner: Path, directory: Path):
     print(f"Verified a 288-triangle scene and close camera traversal; orbit rendered {flips / 3:.1f} FPS.")
 
 
+def menu_shoulders_and_audio(runner: Path, directory: Path):
+    game = Game(directory)
+    game.run(65)
+    game.commands.append("sound")
+    for _ in range(2):
+        game.run(1, START)
+        game.commands.append("sound")
+    game.run(15)
+    game.commands.append("sound")
+    game.tap(L)  # Tools wraps backward to File.
+    game.tap(A)  # Save to Cartridge.
+    game.run(55)
+    game.tap(A)
+    game.tap(DOWN)
+    game.tap(A)
+    game.run(20)
+    game.commands.append(f"save {directory / 'shoulder-save.sav'}")
+    game.tap(START)
+    game.tap(R,3)  # Tools -> Scene -> View -> File.
+    game.tap(UP)  # Sounds is last.
+    game.tap(A)
+    game.run(20)
+    game.commands.append("sound")
+    game.menu(tab=3,row=4)  # Mute music too.
+    game.commands.append("sound")
+    game.menu(tab=3,row=5)  # Re-enable effects while the music stays muted.
+    game.commands.append("sound")
+    game.run(20)
+    game.commands.append("sound")
+    game.menu(tab=3,row=4)
+    game.run(20)
+    game.commands.append("sound")
+    output = game.execute(runner)
+    states = [int(line.split()[1],16) for line in output.splitlines() if line.startswith("Sound ")]
+    assert states[0] == 1 and 3 in states[1:3], states
+    assert states[3:] == [1, 1, 0, 2, 0, 1], states
+    assert len(game.scene("shoulder-save").meshes) == 3
+    print("Verified L/R menu tabs, PCM effects over the music, and independent mute toggles.")
+
+
 def deep_space_nine(runner: Path, directory: Path):
     game = Game(directory)
     game.run(65)
-    game.file(7)
+    game.menu(tab=3,row=3)
+    game.run(90)
+    game.tap(R)
+    game.shot("bundled-shoulder")
+    game.tap(L)
+    game.tap(RIGHT)
+    game.shot("bundled-projects")
+    game.tap(A)
+    game.tap(B)
+    game.shot("bundled-back")
+    game.tap(START)
+    game.save("bundled-cancelled")
+    game.bundle(2)
     game.run(140)
     game.shot("deep-space-nine")
     game.save("deep-space-nine")
     game.menu(tab=1, row=3)
     game.menu(tab=1, row=7)  # Hide one upper/lower pylon pair and its spoke.
     game.save("station-pylon-hidden")
-    game.file(1)
+    game.load()
     game.commands.append("reset")
     game.run(65)
     game.save("station-reloaded")
@@ -758,6 +927,9 @@ def deep_space_nine(runner: Path, directory: Path):
     game.shot("station-underside")
     game.execute(runner)
 
+    assert (directory / "bundled-projects.ppm").read_bytes() == (directory / "bundled-back.ppm").read_bytes()
+    assert (directory / "bundled-projects.ppm").read_bytes() == (directory / "bundled-shoulder.ppm").read_bytes()
+    assert [mesh.kind for mesh in game.scene("bundled-cancelled").meshes] == [0, 5, 4]
     scene = game.scene("deep-space-nine")
     assert [mesh.kind for mesh in scene.meshes] == [13, 14, 15, 16, 16, 16]
     hidden = game.scene("station-pylon-hidden").meshes
@@ -781,8 +953,9 @@ def multi_object_workflow(runner: Path, directory: Path):
     game.save("group-original")
     game.menu(tab=2, row=6)  # Remove gizmos from the outline check.
     game.tap(START)
-    game.tap(RIGHT)  # Scene, with the cube already selected.
+    game.tap(R)  # Scene, with the cube already selected.
     game.tap(DOWN)
+    game.run(8,R)  # Hold the modifier before pressing A.
     game.tap(R | A)  # Add the sphere.
     game.tap(DOWN)
     game.tap(R | A)  # Add and remove the cone, leaving it untouched.
@@ -839,8 +1012,7 @@ def multi_object_workflow(runner: Path, directory: Path):
     transform(0, UP)
     game.menu(row=4)
     game.menu(row=5)
-    game.menu(row=7)
-    game.run(25)
+    game.save_to(timeline=True)
     game.commands.append(f"save {directory / 'group-keyed.sav'}")
     game.tap(B)
     for _ in range(13):
@@ -909,6 +1081,7 @@ def main():
         directory = args.keep.resolve()
         directory.mkdir(parents=True, exist_ok=True)
         workflow(runner, directory)
+        project_slots(runner, directory)
         mesh_and_capacity(runner, directory)
         near_clip(runner, directory)
         underside_and_wide_view(runner, directory)
@@ -916,6 +1089,7 @@ def main():
         visibility_and_walker(runner, directory)
         depth_and_toolbar(runner, directory)
         edge_render_and_delete(runner, directory)
+        menu_shoulders_and_audio(runner, directory)
         deep_space_nine(runner, directory)
         animation_workflow(runner, directory)
         multi_object_workflow(runner, directory)
@@ -923,6 +1097,7 @@ def main():
     else:
         with tempfile.TemporaryDirectory(prefix="nano3d-") as tmp:
             workflow(runner, Path(tmp))
+            project_slots(runner, Path(tmp))
             mesh_and_capacity(runner, Path(tmp))
             near_clip(runner, Path(tmp))
             underside_and_wide_view(runner, Path(tmp))
@@ -930,6 +1105,7 @@ def main():
             visibility_and_walker(runner, Path(tmp))
             depth_and_toolbar(runner, Path(tmp))
             edge_render_and_delete(runner, Path(tmp))
+            menu_shoulders_and_audio(runner, Path(tmp))
             deep_space_nine(runner, Path(tmp))
             animation_workflow(runner, Path(tmp))
             multi_object_workflow(runner, Path(tmp))

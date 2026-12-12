@@ -1,12 +1,14 @@
 #include <tonc.h>
 
+#include "audio.hpp"
 #include "editor.hpp"
 
 static EWRAM_BSS nano::Editor editor;
 
 int main() {
-    REG_WAITCNT = 0x4317; // Game Pak prefetch with 3/1-cycle ROM access.
+    REG_WAITCNT = 0x4303; // Game Pak prefetch with standard 4/2-cycle ROM access.
     nano::draw::init();
+    nano::initAudio();
     nano::initInput();
     nano::initEditor(editor);
     unsigned frames = 0, measuredAt = 0;

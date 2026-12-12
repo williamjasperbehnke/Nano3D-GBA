@@ -4,7 +4,11 @@
 
 namespace nano {
 
-bool saveScene(const Scene& scene);
-bool loadScene(Scene& scene);
+constexpr int ProjectSlots = 3;
+unsigned previewProjects(void (*drawProject)(int,Scene*));
+void previewBundledProjects(void (*drawProject)(int,Scene*));
+bool saveScene(const Scene& scene, int project);
+bool loadScene(Scene& scene, int project);
+bool loadLatestScene(Scene& scene, int& project);
 
 } // namespace nano

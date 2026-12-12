@@ -1,7 +1,9 @@
 #include <cstring>
 
 #include "animation.hpp"
+#include "audio.hpp"
 #include "editor.hpp"
+#include "projects.hpp"
 #include "save.hpp"
 
 namespace nano {
@@ -13,7 +15,8 @@ const char* modeName(Mode mode) {
 
 const char* menuTitle(Menu menu) {
     constexpr const char* names[] = {"","TOOLS","SCENE","VIEW","PROJECT","ADD PRIMITIVE",
-                                      "MESH SELECTION","FACE MATERIAL","REPLACE SCENE?","ANIMATION"};
+                                      "MESH SELECTION","FACE MATERIAL","REPLACE SCENE?","ANIMATION",
+                                      "SAVE TO CARTRIDGE","LOAD FROM CARTRIDGE","BUNDLED PROJECTS"};
     return names[menu];
 }
 
@@ -111,11 +114,9 @@ int items(const Editor& e, MenuItem (&list)[16]) {
         list[n++] = {"Save to cartridge",Save};
         list[n++] = {"Load from cartridge",Load};
         list[n++] = {"New empty scene",NewEmpty};
-        list[n++] = {"Open sample scene",OpenSample};
-        list[n++] = {"Open Aster Interceptor",OpenShowcase};
-        list[n++] = {"Open Bastion Walker",OpenWalker};
-        list[n++] = {"Open animated Aster",OpenAnimatedShowcase};
-        list[n++] = {"Open Deep Space Nine",OpenDeepSpaceNine};
+        list[n++] = {"Bundled projects",OpenBundled};
+        list[n++] = {musicEnabled() ? "Music: on" : "Music: off",MusicToggle};
+        list[n++] = {soundEnabled() ? "Sounds: on" : "Sounds: off",SoundToggle};
         break;
     case Add:
         for (int i=0; i<PrimitiveCount; ++i) list[n++] = {MeshNames[i],PrimitiveRow,i};
@@ -128,7 +129,7 @@ int items(const Editor& e, MenuItem (&list)[16]) {
         break;
     case Confirm:
         list[n++] = {"Keep editing",ConfirmNo};
-        list[n++] = {"Replace scene",ConfirmYes};
+        list[n++] = {e.confirm == SaveToProject ? "Overwrite project" : "Replace scene",ConfirmYes};
         break;
     case Animation: {
         list[n++] = {"Move pose",MoveTool,0,selected(e)};
@@ -141,6 +142,17 @@ int items(const Editor& e, MenuItem (&list)[16]) {
         list[n++] = {"Save to cartridge",Save};
         break;
     }
+    case SaveProjectMenu:
+    case LoadProjectMenu: {
+        for (int i=0; i<ProjectSlots; ++i) {
+            const bool occupied = e.occupiedProjects&objectBit(i);
+            list[n++] = {"",ProjectRow,i,occupied || e.menu == SaveProjectMenu};
+        }
+        break;
+    }
+    case BundledProjectMenu:
+        for (int i=0; i<BundledProjectCount; ++i) list[n++] = {"",ProjectRow,i};
+        break;
     case Closed:
         break;
     }
@@ -157,6 +169,7 @@ static void setMenu(Editor& e, Menu menu, int row = 0) {
     e.row = row;
     e.scroll = clamp(row-7,0,8);
     e.toast = nullptr;
+    e.menuRightPending = false;
 }
 
 static EditState state(const Editor& e) { return {e.selection,e.scene.active,e.mode,e.objects}; }
@@ -197,8 +210,11 @@ static void pickObjectSlot(Editor& e, int slot, bool additive) {
 }
 
 void initEditor(Editor& e) {
-    if (loadScene(e.scene)) notice(e,"CARTRIDGE SCENE LOADED");
-    else newScene(e.scene,true);
+    if (loadLatestScene(e.scene,e.project)) notice(e,"CARTRIDGE PROJECT LOADED");
+    else {
+        newScene(e.scene,true);
+        if (!saveScene(e.scene,0)) notice(e,"SAMPLE SAVE FAILED");
+    }
     e.objects = objectBit(e.scene.active);
     e.toolbar = e.hierarchy = true;
     e.redrawView = e.redrawPanels = true;
@@ -309,6 +325,7 @@ static void updateTransform(Editor& e, const Input& input) {
     Modal& modal = e.modal;
     Object& object = e.scene.objects[e.scene.active];
     if (input.hit(B)) {
+        playSound(Sound::Back);
         e.redrawPanels = e.redrawView = true;
         resetTransform(e);
         modal.active = false;
@@ -320,10 +337,14 @@ static void updateTransform(Editor& e, const Input& input) {
         if (input.hit(Left)) modal.axis = 0;
         if (input.hit(Right)) modal.axis = 1;
         if (input.hit(Up)) modal.axis = 2;
-        if (input.hit(A) && modal.axis >= 0) modal.selectedAxis = true;
+        if (input.hit(A) && modal.axis >= 0) {
+            modal.selectedAxis = true;
+            playSound(Sound::Navigate);
+        }
         return;
     }
     if (input.hit(Select)) {
+        playSound(Sound::Navigate);
         e.redrawPanels = e.redrawView = true;
         resetTransform(e);
         modal.selectedAxis = false;
@@ -331,6 +352,7 @@ static void updateTransform(Editor& e, const Input& input) {
         return;
     }
     if (input.hit(A)) {
+        playSound(Sound::Confirm);
         e.redrawView = true;
         if (e.timeline) {
             modal.active = false;
@@ -399,28 +421,39 @@ static void updateTransform(Editor& e, const Input& input) {
 }
 
 static void replaceScene(Editor& e) {
-    if (e.confirm == Load && !loadScene(e.scene)) {
-        notice(e,"NO VALID CARTRIDGE SCENE");
-        return;
+    const bool loading = e.confirm == LoadProject;
+    if (loading) {
+        const int project = e.pendingProject;
+        if (!loadScene(e.scene,project)) {
+            notice(e,"NO VALID CARTRIDGE PROJECT");
+            return;
+        }
+        e.project = project;
     }
-    if (e.confirm == OpenAnimatedShowcase) animateShowcase(e.scene);
-    else if (e.confirm == OpenDeepSpaceNine) makeDeepSpaceNine(e.scene);
-    else if (e.confirm == OpenWalker) makeWalker(e.scene);
-    else if (e.confirm == OpenShowcase) makeShowcase(e.scene);
-    else if (e.confirm != Load) newScene(e.scene,e.confirm == OpenSample);
+    if (e.confirm == LoadBundled) BundledProjects[e.pendingProject].open(e.scene);
+    else if (!loading) newScene(e.scene,false);
     clearHistory();
     e.objects = objectBit(e.scene.active);
-    setTimeline(e,e.confirm == OpenAnimatedShowcase);
-    if (e.timeline) {
-        e.playing = true;
-        e.playedAt = e.now;
+    setTimeline(e,false);
+    notice(e,loading ? "CARTRIDGE PROJECT LOADED" :
+             e.confirm == LoadBundled ? "BUNDLED PROJECT OPENED" : "EMPTY SCENE CREATED");
+}
+
+static void saveProject(Editor& e, int project) {
+    if (!saveScene(e.scene,project)) {
+        notice(e,"CARTRIDGE WRITE FAILED");
+        return;
     }
-    notice(e,e.confirm == Load ? "CARTRIDGE SCENE LOADED" :
-             e.confirm == OpenAnimatedShowcase ? "ANIMATED ASTER OPENED" :
-             e.confirm == OpenDeepSpaceNine ? "DEEP SPACE NINE OPENED" :
-             e.confirm == OpenWalker ? "BASTION WALKER OPENED" :
-             e.confirm == OpenShowcase ? "ASTER INTERCEPTOR OPENED" :
-             e.confirm == OpenSample ? "SAMPLE SCENE OPENED" : "EMPTY SCENE CREATED");
+    e.project = project;
+    constexpr const char* messages[] = {"PROJECT 1 SAVED","PROJECT 2 SAVED","PROJECT 3 SAVED"};
+    notice(e,messages[project]);
+}
+
+static void cancelConfirm(Editor& e) {
+    if (e.confirm == SaveToProject) setMenu(e,SaveProjectMenu,e.pendingProject);
+    else if (e.confirm == LoadProject) setMenu(e,LoadProjectMenu,e.pendingProject);
+    else if (e.confirm == LoadBundled) setMenu(e,BundledProjectMenu,e.pendingProject);
+    else setMenu(e,FileMenu);
 }
 
 static Vertex spawnPosition(const Scene& scene, int index, MeshKind kind) {
@@ -491,9 +524,12 @@ static void duplicateObjects(Editor& e) {
 
 static void activate(Editor& e, MenuItem item) {
     if (!item.enabled) {
+        playSound(Sound::Reject);
         notice(e,"TOOL UNAVAILABLE");
         return;
     }
+    if (item.action != SoundToggle) playSound(item.action == ConfirmNo ? Sound::Back : Sound::Confirm);
+    const Menu sourceMenu = e.menu;
     e.menu = Closed;
     e.toast = nullptr;
     Scene& scene = e.scene;
@@ -633,23 +669,36 @@ static void activate(Editor& e, MenuItem item) {
         break;
     }
     case Save:
-        notice(e,saveScene(scene) ? "SCENE SAVED TO CARTRIDGE" : "CARTRIDGE WRITE FAILED");
-        break;
     case Load:
+    case OpenBundled:
+        e.projectBrowserDirty = true;
+        setMenu(e,item.action == Save ? SaveProjectMenu :
+                  item.action == OpenBundled ? BundledProjectMenu : LoadProjectMenu);
+        break;
+    case ProjectRow:
+        e.pendingProject = item.value;
+        if (sourceMenu == SaveProjectMenu && !(e.occupiedProjects&objectBit(item.value))) {
+            saveProject(e,item.value);
+        } else {
+            e.confirm = sourceMenu == SaveProjectMenu ? SaveToProject :
+                        sourceMenu == BundledProjectMenu ? LoadBundled : LoadProject;
+            setMenu(e,Confirm);
+        }
+        break;
     case NewEmpty:
-    case OpenSample:
-    case OpenShowcase:
-    case OpenWalker:
-    case OpenAnimatedShowcase:
-    case OpenDeepSpaceNine:
         e.confirm = item.action;
         setMenu(e,Confirm);
         break;
     case ConfirmYes:
-        replaceScene(e);
+        if (e.confirm == SaveToProject) saveProject(e,e.pendingProject);
+        else replaceScene(e);
         break;
     case ConfirmNo:
-        setMenu(e,FileMenu);
+        cancelConfirm(e);
+        break;
+    case SaveToProject:
+    case LoadProject:
+    case LoadBundled:
         break;
     case Solid:
         scene.wire = !scene.wire;
@@ -676,7 +725,24 @@ static void activate(Editor& e, MenuItem item) {
     case Diagnostics:
         e.diagnostics = !e.diagnostics;
         break;
+    case SoundToggle:
+        setSoundEnabled(!soundEnabled());
+        playSound(Sound::Confirm);
+        notice(e,soundEnabled() ? "SOUNDS ON" : "SOUNDS OFF");
+        break;
+    case MusicToggle:
+        setMusicEnabled(!musicEnabled());
+        notice(e,musicEnabled() ? "MUSIC ON" : "MUSIC OFF");
+        break;
     case OpenTimeline:
+        if (!active(e)) {
+            for (int i=0; i<MaxObjects; ++i) {
+                const Object& object = scene.objects[i];
+                if (!object.used || object.hidden) continue;
+                chooseObject(e,i);
+                break;
+            }
+        }
         setTimeline(e,true);
         break;
     case AddKey:
@@ -697,29 +763,48 @@ static void activate(Editor& e, MenuItem item) {
 
 static void updateMenu(Editor& e, const Input& input) {
     if (input.hit(Start)) {
+        playSound(Sound::Back);
         e.menu = Closed;
         return;
     }
     if (input.hit(B)) {
+        playSound(Sound::Back);
         if (e.menu == Add || e.menu == Mesh || e.menu == Palette) setMenu(e,Tools);
-        else if (e.menu == Confirm) setMenu(e,FileMenu);
+        else if (e.menu == Confirm) cancelConfirm(e);
+        else if (e.menu == SaveProjectMenu || e.menu == LoadProjectMenu ||
+                 e.menu == BundledProjectMenu) setMenu(e,e.timeline ? Animation : FileMenu);
         else e.menu = Closed;
         return;
     }
     if (e.menu >= Tools && e.menu <= FileMenu) {
-        if (input.step(Right)) setMenu(e,Menu(e.menu == FileMenu ? Tools : e.menu+1));
-        if (input.step(Left)) setMenu(e,Menu(e.menu == Tools ? FileMenu : e.menu-1));
+        // Wait for R release so a held shoulder can still modify a Scene pick.
+        if (input.hit(R)) e.menuRightPending = true;
+        if (input.hit(A) && input.additivePick) e.menuRightPending = false;
+        const bool rightShoulder = e.menuRightPending && (input.released&R);
+        if (input.released&R) e.menuRightPending = false;
+        const bool forward = input.step(Right) || rightShoulder;
+        const bool back = input.step(Left) || input.hit(L);
+        if (forward != back) {
+            const int tab = (e.menu-Tools+(forward ? 1 : 3))%4;
+            setMenu(e,Menu(Tools+tab));
+            playSound(Sound::Navigate);
+            return;
+        }
     }
     MenuItem list[16];
     const int count = items(e,list);
     if (!count) return;
-    if (input.step(Down)) e.row = (e.row+1)%count;
-    if (input.step(Up)) e.row = (e.row+count-1)%count;
+    const int before = e.row;
+    const bool browser = e.menu == SaveProjectMenu || e.menu == LoadProjectMenu || e.menu == BundledProjectMenu;
+    if (input.step(Down) || (browser && (input.step(Right) || input.hit(R)))) e.row = (e.row+1)%count;
+    if (input.step(Up) || (browser && (input.step(Left) || input.hit(L)))) e.row = (e.row+count-1)%count;
     if (e.row < e.scroll) e.scroll = e.row;
     if (e.row >= e.scroll+8) e.scroll = e.row-7;
+    if (e.row != before) playSound(Sound::Navigate);
     if (input.hit(A)) {
         const MenuItem& item = list[e.row];
         if (input.additivePick && e.mode == ObjectMode && item.action == ObjectRow && item.enabled) {
+            playSound(Sound::Confirm);
             pickObjectSlot(e,item.value,true);
         } else activate(e,item);
     }
@@ -741,6 +826,7 @@ static void pick(Editor& e, bool additive) {
         }
         for (int i=0; i<MaxObjects; ++i) {
             if (e.scene.objects[i].used && row-- == 0) {
+                playSound(Sound::Confirm);
                 pickObjectSlot(e,i,additive);
                 if (!additive) e.recenter = true;
                 return;
@@ -749,11 +835,14 @@ static void pick(Editor& e, bool additive) {
         return;
     }
     if (e.mode == ObjectMode) {
-        pickObjectSlot(e,pickObject(e.scene,e.x,e.y),additive);
+        const int slot = pickObject(e.scene,e.x,e.y);
+        if (slot >= 0) playSound(Sound::Confirm);
+        pickObjectSlot(e,slot,additive);
         return;
     }
     const Selection found = pickMesh(e.scene,e.mode,e.x,e.y);
     if (found.index < 0) return;
+    playSound(Sound::Confirm);
     e.redrawPanels = e.redrawView = true;
     if (e.mode != VertexMode || e.selection.index < 0) e.selection = found;
     else if (found.index == e.selection.index) {
@@ -799,20 +888,24 @@ static void showFrame(Editor& e, int frame) {
 
 static void updateTimeline(Editor& e, const Input& input) {
     if (input.hit(B)) {
+        playSound(Sound::Back);
         setTimeline(e,false);
         return;
     }
     if (input.hit(Start)) {
+        playSound(Sound::Navigate);
         e.playing = false;
         setMenu(e,Animation);
         return;
     }
     if (input.hit(A)) {
+        playSound(e.playing ? Sound::Back : Sound::Confirm);
         e.playing = !e.playing;
         e.playedAt = e.now;
         return;
     }
     if (input.hit(Select)) {
+        playSound(selected(e) ? Sound::Confirm : Sound::Reject);
         e.playing = false;
         keyCurrentPoses(e);
         return;
@@ -856,15 +949,20 @@ void update(Editor& e, Input input) {
         return;
     }
     if (input.hit(Start)) {
+        playSound(Sound::Navigate);
         setMenu(e,Tools);
         return;
     }
     if (input.hit(Select)) {
-        if (visible(e)) setMode(e,e.mode == ObjectMode ? e.lastMesh : ObjectMode);
+        if (visible(e)) {
+            playSound(Sound::Navigate);
+            setMode(e,e.mode == ObjectMode ? e.lastMesh : ObjectMode);
+        }
         else notice(e,active(e) ? "SHOW OBJECT TO EDIT" : "SELECT AN OBJECT TO EDIT");
         return;
     }
     if (input.hit(B)) {
+        playSound(Sound::Back);
         if (e.mode == ObjectMode) chooseObject(e,-1);
         else {
             e.redrawPanels = e.redrawView = true;

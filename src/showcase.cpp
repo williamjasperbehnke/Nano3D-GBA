@@ -1,4 +1,4 @@
-#include "model.hpp"
+#include "animation.hpp"
 
 namespace nano {
 
@@ -163,6 +163,7 @@ void makeShowcase(Scene& scene) {
     makeWing(scene.objects[3],1);
     makeEngine(scene.objects[4],-295);
     makeEngine(scene.objects[5],295);
+    addAsterFlight(scene);
 }
 
 } // namespace nano

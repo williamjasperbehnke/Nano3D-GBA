@@ -1,6 +1,10 @@
 /* Drive the retail ROM with standard GBA key masks and inspect the video/SRAM. */
 #include <mgba/flags.h>
 #include <mgba/core/core.h>
+#if __has_include(<mgba/core/blip_buf.h>)
+#include <mgba/core/blip_buf.h>
+#define HAVE_BLIP 1
+#endif
 #include <mgba/core/log.h>
 #include <mgba/gba/core.h>
 #include <mgba-util/vfs.h>
@@ -10,7 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { Width = 240, Height = 160 };
+enum { Width = 240, Height = 160, AudioRate = 48000 };
 static color_t video[Width * Height];
 
 static int write_pixels(FILE* file) {
@@ -42,6 +46,47 @@ static int screenshot(const char* name) {
     if (!file) return 0;
     const int written = fprintf(file, "P6\n%d %d\n255\n", Width, Height) > 0 && write_pixels(file);
     return fclose(file) == 0 && written;
+}
+
+static FILE* start_audio(struct mCore* core, const char* video_path) {
+#if HAVE_BLIP
+    // Video encodes at 30 FPS, with one captured frame per two GBA frames.
+    const int clock_rate = core->frameCycles(core)*60;
+    for (int i=0; i<2; ++i) {
+        blip_t* channel = core->getAudioChannel(core,i);
+        blip_clear(channel);
+        blip_set_rates(channel,clock_rate,AudioRate);
+    }
+    char path[2020];
+    snprintf(path,sizeof(path),"%s.pcm",video_path);
+    return fopen(path,"wb");
+#else
+    (void) core;
+    (void) video_path;
+    fprintf(stderr,"Audio capture needs mGBA development headers with the blip buffer API.\n");
+    return NULL;
+#endif
+}
+
+static int write_audio(struct mCore* core, FILE* file) {
+#if HAVE_BLIP
+    blip_t* left = core->getAudioChannel(core,0);
+    blip_t* right = core->getAudioChannel(core,1);
+    short pcm[2048];
+    for (;;) {
+        const int available = blip_samples_avail(left);
+        if (available != blip_samples_avail(right)) return 0;
+        if (!available) return 1;
+        const int count = available < 1024 ? available : 1024;
+        blip_read_samples(left,pcm,count,1);
+        blip_read_samples(right,pcm+1,count,1);
+        if (fwrite(pcm,2*sizeof(short),count,file) != (size_t) count) return 0;
+    }
+#else
+    (void) core;
+    (void) file;
+    return 0;
+#endif
 }
 
 static int save(struct mCore* core, const char* name) {
@@ -94,6 +139,7 @@ int main(int argc, char** argv) {
     unsigned page = 0;
     unsigned recorded = 0;
     FILE* recording = NULL;
+    FILE* audio = NULL;
     while (fgets(line, sizeof(line), stdin)) {
         if (sscanf(line, "run %d %x", &frames, &keys) == 2) {
             core->setKeys(core, keys);
@@ -103,17 +149,20 @@ int main(int argc, char** argv) {
                 flips += current != page;
                 page = current;
                 ++count;
-                // Preserve real emulator timing at one sample per two VBlanks.
-                if (recording && (++recorded & 1) == 0 && !write_pixels(recording)) return 1;
+                if (recording) {
+                    if (!write_audio(core,audio)) return 1;
+                    if ((++recorded & 1) == 0 && !write_pixels(recording)) return 1;
+                }
             }
         } else if (sscanf(line, "record %1999[^\n]", path) == 1) {
             if (recording) return 2;
             recording = fopen(path, "wb");
-            if (!recording) return 1;
+            audio = start_audio(core,path);
+            if (!recording || !audio) return 1;
             recorded = 0;
         } else if (strncmp(line, "stop-recording", 14) == 0) {
-            if (!recording || fclose(recording)) return 1;
-            recording = NULL;
+            if (!recording || fclose(recording) || fclose(audio)) return 1;
+            recording = audio = NULL;
         } else if (sscanf(line, "shot %1999[^\n]", path) == 1) {
             if (!screenshot(path)) return 1;
         } else if (sscanf(line, "save %1999[^\n]", path) == 1) {
@@ -124,12 +173,16 @@ int main(int argc, char** argv) {
         } else if (strncmp(line, "rate", 4) == 0) {
             printf("%d flips / %d frames\n", flips, count);
             count = flips = 0;
+        } else if (strncmp(line, "sound", 5) == 0) {
+            unsigned music = (core->busRead16(core, 0x040000C6) >> 15) & 1;
+            unsigned effect = (core->busRead16(core, 0x040000D2) >> 15) & 1;
+            printf("Sound %x\n", music | (effect << 1));
         } else {
             fprintf(stderr, "Unknown command: %s", line);
             return 2;
         }
     }
-    if (recording && fclose(recording)) return 1;
+    if (recording && (fclose(recording) || fclose(audio))) return 1;
     mCoreConfigDeinit(&core->config);
     core->deinit(core);
     return 0;

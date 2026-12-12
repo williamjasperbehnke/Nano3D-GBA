@@ -25,7 +25,12 @@ static constexpr uint8_t Palette[][3] = {
 static int rgb(int r, int g, int b) { return RGB15(r>>3,g>>3,b>>3); }
 
 void init() {
-    REG_DISPCNT = DCNT_MODE4 | DCNT_BG2;
+    REG_DISPCNT = DCNT_MODE4 | DCNT_BG2 | DCNT_BLANK;
+    REG_BG2CNT = 0;
+    REG_BG2PA = REG_BG2PD = 0x100;
+    REG_BG2PB = REG_BG2PC = 0;
+    REG_BG2X = REG_BG2Y = 0;
+    REG_BLDCNT = 0;
     for (unsigned i=0; i<sizeof(Palette)/sizeof(Palette[0]); ++i) {
         pal_bg_mem[i] = rgb(Palette[i][0],Palette[i][1],Palette[i][2]);
     }
@@ -46,6 +51,9 @@ static void transfer(const void* source, void* target, unsigned mode) {
     REG_DMA3SAD = reinterpret_cast<uint32_t>(source);
     REG_DMA3DAD = reinterpret_cast<uint32_t>(target);
     REG_DMA3CNT = mode | DMA_32 | DMA_ENABLE | (Width*Height/4);
+    // Allow the hardware's startup delay before accessing DMA registers again.
+    asm volatile("nop\n\tnop" ::: "memory");
+    while (REG_DMA3CNT & DMA_ENABLE) {}
 }
 
 void begin() {
@@ -63,7 +71,9 @@ void cacheBase() {
 
 int cacheBytes() { return sizeof(base); }
 
-void present() { REG_DISPCNT ^= DCNT_PAGE; }
+void present() {
+    REG_DISPCNT = DCNT_MODE4 | DCNT_BG2 | (page == vid_mem_back ? DCNT_PAGE : 0);
+}
 
 void bounds(Rect rect) {
     clip = rect;

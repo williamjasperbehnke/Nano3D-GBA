@@ -1,17 +1,20 @@
 #include <tonc.h>
 
+#include "audio.hpp"
 #include "input.hpp"
 
 namespace nano {
 
-static volatile unsigned ticks, pressed, repeated, held, directionAge, modifiers;
+static volatile unsigned ticks, pressed, released, repeated, held, directionAge, modifiers;
 static volatile bool additivePick;
 static unsigned previous;
 
 static void onVBlank() {
     ++ticks;
+    updateAudio();
     const unsigned keys = (~REG_KEYINPUT)&0x3FF;
     const unsigned edges = keys&~held;
+    released |= held&~keys;
     pressed |= edges;
     repeated |= edges;
     if (edges&A) additivePick = keys&R;
@@ -29,9 +32,9 @@ void initInput() {
 Input pollInput() {
     REG_IME = 0;
     const unsigned now = ticks;
-    const Input state{held,pressed,repeated,directionAge,now-previous,now,modifiers,additivePick};
+    const Input state{held,pressed,released,repeated,directionAge,now-previous,now,modifiers,additivePick};
     previous = now;
-    pressed = repeated = 0;
+    pressed = released = repeated = 0;
     REG_IME = 1;
     return state;
 }
